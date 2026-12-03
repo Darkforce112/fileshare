@@ -3,6 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="manifest" href="/static/manifest.json">
+  <meta name="theme-color" content="#0d6efd">
+  <link rel="apple-touch-icon" href="/static/icon-192.png">
   <title>Send files directly, browser to browser</title>
   <script>
     document.documentElement.setAttribute('data-bs-theme',
@@ -31,12 +34,13 @@
 
   <!-- Sender -->
   <section id="senderPanel" class="d-none">
-    <div id="dropzone" tabindex="0" role="button" aria-label="Choose a file to send">
-      <div class="fw-semibold">Drop a file here, or click to choose one</div>
+    <div id="dropzone" tabindex="0" role="button" aria-label="Choose files to send">
+      <div class="fw-semibold">Drop files here, or click to choose them</div>
       <div class="text-body-secondary small">Files go straight to the other browser. Nothing is uploaded to the server.</div>
-      <input id="fileInput" type="file" class="d-none">
+      <input id="fileInput" type="file" multiple class="d-none">
     </div>
     <div id="fileInfo" class="small text-body-secondary mt-2"></div>
+    <ul id="fileList" class="list-group list-group-flush small mt-2 d-none"></ul>
 
     <div class="card mt-3"><div class="card-body">
       <label for="shareLink" class="form-label fw-semibold">Link for the receiver</label>
@@ -50,11 +54,12 @@
 
   <!-- Receiver -->
   <section id="receiverPanel" class="d-none">
-    <p class="text-body-secondary mb-3">You joined a transfer room. Keep this page open until the sender picks a file.</p>
+    <p class="text-body-secondary mb-3">You joined a transfer room. Keep this page open until the sender picks files.</p>
     <div id="offer" class="card border-primary d-none"><div class="card-body">
-      <h2 class="h6">Incoming file</h2>
+      <h2 class="h6">Incoming files</h2>
       <div id="offerName" class="fw-semibold text-break"></div>
       <div id="offerSize" class="text-body-secondary mb-2"></div>
+      <ul id="offerList" class="list-group list-group-flush small mb-3 d-none"></ul>
       <div id="offerWarn" class="alert alert-warning small d-none"></div>
       <button id="acceptBtn" class="btn btn-primary" type="button">Choose where to save</button>
       <button id="declineBtn" class="btn btn-outline-secondary" type="button">Decline</button>
@@ -83,5 +88,12 @@
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <script src="/static/app.js"></script>
+<script>
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('/sw.js').catch(console.error);
+    });
+  }
+</script>
 </body>
 </html>

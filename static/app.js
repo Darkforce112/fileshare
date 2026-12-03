@@ -15,7 +15,8 @@ const $ = (id) => document.getElementById(id);
 let ws, pc, dc, role = null, roomId;
 let dcOpen = false, closedByUs = false, fatal = false, retries = 0;
 let heartbeat, wakeTimer, sigQueue = Promise.resolve();
-let selectedFile = null, tx = null, rx = null, wakeLock = null;
+let fileQueue = [], tx = null, rx = null, wakeLock = null;
+let dirHandle = null, batchAccepted = false;
 
 // ---------- helpers ----------
 const fmtBytes = (n) => {
@@ -33,6 +34,37 @@ function setStatus(text, kind = 'secondary', spinner = false) {
   $('status').className = `alert alert-${kind} d-flex align-items-center gap-2`;
   $('status').firstElementChild.classList.toggle('d-none', !spinner);
   $('statusText').textContent = text;
+}
+function renderFileList(ul, items) {
+  ul.innerHTML = '';
+  if (!items || !items.length) {
+    ul.classList.add('d-none');
+    return;
+  }
+  items.forEach((f, idx) => {
+    const li = document.createElement('li');
+    li.className = 'list-group-item d-flex justify-content-between align-items-center px-0 py-1';
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'text-truncate me-2';
+    nameSpan.textContent = `${idx + 1}. ${f.name}`;
+    const sizeSpan = document.createElement('span');
+    sizeSpan.className = 'text-body-secondary text-nowrap';
+    sizeSpan.textContent = fmtBytes(f.size);
+    li.append(nameSpan, sizeSpan);
+    ul.appendChild(li);
+  });
+  ul.classList.remove('d-none');
+}
+function updateSenderList() {
+  const all = tx ? [tx.file, ...fileQueue] : [...fileQueue];
+  if (!all.length) {
+    $('fileInfo').textContent = '';
+    renderFileList($('fileList'), []);
+    return;
+  }
+  const totalBytes = all.reduce((sum, f) => sum + f.size, 0);
+  $('fileInfo').textContent = `${all.length} file${all.length > 1 ? 's' : ''} (${fmtBytes(totalBytes)} total)`;
+  renderFileList($('fileList'), all);
 }
 const sendCtl = (o) => { if (dc && dc.readyState === 'open') dc.send(JSON.stringify(o)); };
 const sendSig = (o) => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); };
@@ -112,7 +144,7 @@ function connect() {
   };
   ws.onmessage = (ev) => {
     let m; try { m = JSON.parse(ev.data); } catch { return; }
-    sigQueue = sigQueue.then(() => onSignal(m)).catch(console.error); // keep message order
+    sigQueue = sigQueue.then(() => onSignal(m)).catch(console.error);
   };
   ws.onclose = () => {
     clearTimeout(wakeTimer); clearInterval(heartbeat);
@@ -179,7 +211,7 @@ function setupDC(ch) {
   dc.bufferedAmountLowThreshold = LOW_WATER;
   dc.onopen = () => {
     dcOpen = true;
-    closeSignaling(); // free the server as soon as the P2P link is up
+    closeSignaling();
     setStatus('Connected directly to the other browser.', 'success');
     maybeSendMeta();
   };
@@ -195,9 +227,14 @@ function setupDC(ch) {
 }
 function onControl(m) {
   switch (m.type) {
-    case 'meta': offerIncoming(m); break;                 // receiver
-    case 'accept': if (tx && !tx.streaming) streamFile(); break; // sender
-    case 'decline': tx = null; setStatus('The receiver declined the file.', 'warning'); break;
+    case 'meta': offerIncoming(m); break;
+    case 'accept': if (tx && !tx.streaming) streamFile(); break;
+    case 'decline':
+      tx = null;
+      fileQueue = [];
+      updateSenderList();
+      setStatus('The receiver declined the transfer.', 'warning');
+      break;
     case 'pause': if (tx) tx.paused = true; break;
     case 'resume': if (tx) { tx.paused = false; if (tx.wake) tx.wake(); } break;
     case 'eof': finishReceive(); break;
@@ -210,25 +247,36 @@ function onControl(m) {
 const dz = $('dropzone');
 dz.addEventListener('click', () => $('fileInput').click());
 dz.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('fileInput').click(); } });
-$('fileInput').addEventListener('change', (e) => pickFile(e.target.files[0]));
+$('fileInput').addEventListener('change', (e) => pickFiles(e.target.files));
 ['dragenter', 'dragover'].forEach((t) => dz.addEventListener(t, (e) => { e.preventDefault(); dz.classList.add('over'); }));
 ['dragleave', 'drop'].forEach((t) => dz.addEventListener(t, (e) => { e.preventDefault(); dz.classList.remove('over'); }));
-dz.addEventListener('drop', (e) => pickFile(e.dataTransfer.files[0]));
+dz.addEventListener('drop', (e) => pickFiles(e.dataTransfer.files));
 
-function pickFile(f) {
-  if (!f) return;
-  if (tx) { setStatus('Finish or cancel the current transfer first.', 'warning'); return; }
-  selectedFile = f;
-  $('fileInfo').textContent = `Selected: ${f.name} (${fmtBytes(f.size)})`;
+function pickFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  fileQueue.push(...files);
   $('fileInput').value = '';
-  if (dcOpen) maybeSendMeta();
-  else setStatus('File ready. It will be offered as soon as the receiver opens the link.', 'info', true);
+  updateSenderList();
+
+  if (dcOpen && !tx) maybeSendMeta();
+  else if (!dcOpen) setStatus('Files ready. They will be offered as soon as the receiver opens the link.', 'info', true);
 }
 function maybeSendMeta() {
-  if (role !== 'sender' || !selectedFile || !dcOpen || tx) return;
-  const file = selectedFile; selectedFile = null;
+  if (role !== 'sender' || !fileQueue.length || !dcOpen || tx) return;
+  const file = fileQueue.shift();
   tx = { file, sent: 0, paused: false, streaming: false, wake: null };
-  sendCtl({ type: 'meta', name: file.name, size: file.size, mime: file.type || 'application/octet-stream' });
+  updateSenderList();
+
+  const batch = [file, ...fileQueue].map((f) => ({ name: f.name, size: f.size }));
+  sendCtl({
+    type: 'meta',
+    name: file.name,
+    size: file.size,
+    mime: file.type || 'application/octet-stream',
+    remaining: fileQueue.length,
+    batch
+  });
   setStatus(`Waiting for the receiver to accept “${file.name}”…`, 'info', true);
 }
 function waitDrain() {
@@ -244,13 +292,15 @@ function waitDrain() {
 }
 async function streamFile() {
   const t = tx; t.streaming = true;
-  $('tName').textContent = t.file.name;
+  $('tName').textContent = fileQueue.length
+    ? `${t.file.name} (${fileQueue.length} left after this)`
+    : t.file.name;
   setStatus('Sending…', 'primary', true);
   startWake();
   startStats(t.file.size, () => Math.max(0, t.sent - (dc ? dc.bufferedAmount : 0)));
   try {
     while (t.sent < t.file.size) {
-      if (tx !== t) return; // cancelled
+      if (tx !== t) return;
       if (!dc || dc.readyState !== 'open') throw new Error('Connection lost');
       if (t.paused) { await new Promise((r) => { t.wake = r; }); continue; }
       if (dc.bufferedAmount > HIGH_WATER) { await waitDrain(); continue; }
@@ -267,8 +317,12 @@ function senderDone() {
   if (!tx) return;
   const name = tx.file.name;
   stopStats(true); stopWake(); tx = null;
-  setStatus(`“${name}” was sent and saved. You can pick another file.`, 'success');
-  maybeSendMeta();
+  updateSenderList();
+  if (fileQueue.length > 0) {
+    maybeSendMeta();
+  } else {
+    setStatus(`“${name}” was sent and saved. You can pick more files.`, 'success');
+  }
 }
 
 // ---------- receiver ----------
@@ -276,41 +330,87 @@ function offerIncoming(m) {
   if (rx) return;
   rx = { meta: m, received: 0, pending: 0, paused: false, active: false, writable: null,
          chain: Promise.resolve(), chunks: [], chunkBytes: 0, parts: [] };
-  $('offerName').textContent = m.name;
-  $('offerSize').textContent = fmtBytes(m.size);
+
+  if (batchAccepted) {
+    startReceivingFile(rx);
+    return;
+  }
+
+  const batch = m.batch && m.batch.length ? m.batch : [{ name: m.name, size: m.size }];
+  const count = batch.length;
+  const totalBytes = batch.reduce((sum, f) => sum + f.size, 0);
+
+  $('offerName').textContent = count > 1 ? `${count} files` : m.name;
+  $('offerSize').textContent = `${fmtBytes(totalBytes)} total`;
+  renderFileList($('offerList'), batch);
+
   const warn = $('offerWarn');
-  if (!window.showSaveFilePicker) {
-    warn.textContent = `This browser can't stream to disk, so the whole file (${fmtBytes(m.size)}) is held in memory before saving. ` +
-      'Large files (roughly over 1–2 GB) may crash the tab, especially on phones. For 4 GB+ files use Chrome, Edge or Opera on a computer.';
+  if (!window.showDirectoryPicker && !window.showSaveFilePicker) {
+    warn.textContent = `This browser can't stream directly to disk, so files are held in memory before downloading. ` +
+      'Large files (roughly over 1–2 GB) may crash the tab, especially on phones. For large batches use Chrome, Edge or Opera on a computer.';
     warn.classList.remove('d-none');
   } else warn.classList.add('d-none');
-  $('acceptBtn').textContent = window.showSaveFilePicker ? 'Choose where to save' : 'Accept and download';
+
+  if (window.showDirectoryPicker) {
+    $('acceptBtn').textContent = count > 1 ? 'Choose folder to save all' : 'Choose folder to save';
+  } else if (window.showSaveFilePicker) {
+    $('acceptBtn').textContent = 'Choose where to save';
+  } else {
+    $('acceptBtn').textContent = count > 1 ? 'Accept and download all' : 'Accept and download';
+  }
+
   $('offer').classList.remove('d-none');
-  setStatus('The sender wants to send you a file.', 'info');
+  setStatus(count > 1 ? `The sender wants to send you ${count} files.` : 'The sender wants to send you a file.', 'info');
 }
-$('acceptBtn').addEventListener('click', async () => { // must run inside the click for showSaveFilePicker
+$('acceptBtn').addEventListener('click', async () => {
   const r = rx; if (!r) return;
-  if (window.showSaveFilePicker) {
+
+  if (window.showDirectoryPicker && !dirHandle) {
+    try {
+      dirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+    } catch (e) {
+      if (e.name === 'AbortError') return;
+      console.warn('Directory picker unavailable, falling back', e);
+    }
+  } else if (!window.showDirectoryPicker && window.showSaveFilePicker && !(r.meta.remaining > 0)) {
     try {
       const handle = await window.showSaveFilePicker({ suggestedName: r.meta.name });
       r.writable = await handle.createWritable();
     } catch (e) {
-      if (e.name === 'AbortError') return; // user closed the picker; keep the offer open
+      if (e.name === 'AbortError') return;
       console.warn('Save picker unavailable, using in-memory fallback', e);
     }
   }
-  r.active = true;
+
+  batchAccepted = true;
   $('offer').classList.add('d-none');
-  $('tName').textContent = r.meta.name;
+  await startReceivingFile(r);
+});
+async function startReceivingFile(r) {
+  if (dirHandle && !r.writable) {
+    try {
+      const fileHandle = await dirHandle.getFileHandle(r.meta.name, { create: true });
+      r.writable = await fileHandle.createWritable();
+    } catch (e) {
+      console.warn('Could not create file in directory, using in-memory fallback', e);
+    }
+  }
+  r.active = true;
+  $('tName').textContent = r.meta.remaining
+    ? `${r.meta.name} (${r.meta.remaining} left after this)`
+    : r.meta.name;
   setStatus('Receiving…', 'primary', true);
   startWake();
   startStats(r.meta.size, () => r.received);
   sendCtl({ type: 'accept' });
-});
+}
 $('declineBtn').addEventListener('click', () => {
-  sendCtl({ type: 'decline' }); rx = null;
+  sendCtl({ type: 'decline' });
+  rx = null;
+  batchAccepted = false;
+  dirHandle = null;
   $('offer').classList.add('d-none');
-  setStatus('You declined the file.', 'secondary');
+  setStatus('You declined the transfer.', 'secondary');
 });
 function onChunk(buf) {
   const r = rx; if (!r || !r.active) return;
@@ -344,9 +444,21 @@ async function finishReceive() {
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 60000);
     }
+    const moreComing = (r.meta.remaining || 0) > 0;
     stopStats(true); stopWake(); rx = null;
+
+    if (!moreComing) {
+      batchAccepted = false;
+      dirHandle = null;
+    }
+
     sendCtl({ type: 'done' });
-    setStatus(`Saved “${r.meta.name}”. Waiting for the next file if the sender picks one.`, 'success');
+    setStatus(
+      moreComing
+        ? `Saved “${r.meta.name}”. Starting next file…`
+        : `Saved “${r.meta.name}”. Waiting for the next file if the sender picks more.`,
+      'success'
+    );
   } catch (e) { if (rx === r) { sendCtl({ type: 'cancel' }); abortLocal('Receive failed: ' + e.message, 'danger'); } }
 }
 
@@ -356,6 +468,10 @@ function abortLocal(msg, kind) {
   if (r && r.writable) r.writable.abort().catch(() => {});
   if (tx && tx.wake) tx.wake();
   tx = null; rx = null;
+  fileQueue = [];
+  batchAccepted = false;
+  dirHandle = null;
+  updateSenderList();
   stopStats(); stopWake();
   $('offer').classList.add('d-none');
   setStatus(msg, kind);
