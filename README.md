@@ -138,5 +138,5 @@ This repository includes a preconfigured [`render.yaml`](render.yaml) Blueprint:
 ---
 
 <div align="center">
-  Made by <strong>xyz</strong> · <a href="https://github.com/<your-username>/fileshare">GitHub</a>
+  Made by <strong>xyz</strong> · <a href="https://github.com/<darkforce112>/fileshare">GitHub</a>
 </div>
